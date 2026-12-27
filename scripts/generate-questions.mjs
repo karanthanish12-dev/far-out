@@ -4,6 +4,7 @@
  * node scripts/generate-questions.mjs --check    validate only, with no network
  * Facts & aliases: Wikidata (CC0). No keys or user information are sent.
  */
+import {readFileSync} from 'node:fs';
 import {readFile,writeFile,rename,unlink,mkdir} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
@@ -11,6 +12,80 @@ import assert from 'node:assert/strict';
 import {setTimeout as sleep} from 'node:timers/promises';
 
 const dir=fileURLToPath(new URL('../data/',import.meta.url));
+// ─── CAPITAL FLIGHTS · verified Wikidata coordinates in fallback.json ──
+// Spherical great-circle distance, rounded once to the nearest kilometre.
+// These functions are shared verbatim by the game and daily generator.
+function flightDistance(a,b){
+ const rad=Math.PI/180;
+ const h=Math.sin((b.lat-a.lat)*rad/2)**2+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin((b.lon-a.lon)*rad/2)**2;
+ return Math.round(12742.0176*Math.asin(Math.min(1,Math.sqrt(h))))
+}
+function flightAtlas(questions){
+ const rows=questions.find(q=>q.id==='capitals')?.answers||[];
+ if(rows.length<200||!rows.every(a=>/^Q[1-9]\d*$/.test(a.qid)&&Number.isFinite(a.lat)&&Math.abs(a.lat)<=90&&Number.isFinite(a.lon)&&Math.abs(a.lon)<=180&&Number.isInteger(a.langs)&&a.langs>0&&/^https:\/\/en\.wikipedia\.org\/wiki\//.test(a.wiki)))return null;
+ const cities=rows.slice().sort((a,b)=>b.langs-a.langs||+a.qid.slice(1)-Number(b.qid.slice(1)));
+ const ids=new Map(cities.map(a=>[a.qid,a]));
+ if(ids.size!==cities.length)return null;
+ const cache=new Map();
+ function distances(from){
+  if(!cache.has(from))cache.set(from,new Map(cities.map(to=>[to,flightDistance(from,to)])));
+  return cache.get(from)
+ }
+ return {cities,ids,distances}
+}
+function flightQuestion(atlas,id){
+ if(!atlas||typeof id!=='string')return null;
+ const [template,key,b,c,...extra]=id.split('-'),first=atlas.ids.get(key);
+ if(!first||extra.length)return null;
+ const near=atlas.distances(first),answers=[];
+ let prompt;
+ if(template==='range'){
+  const lo=Number(b),hi=Number(c);
+  if(String(lo)!==b||String(hi)!==c||lo<25||hi>20025||!(lo<hi)||lo%25||hi%25)return null;
+  prompt='Name a capital '+lo.toLocaleString('en-US')+' to '+hi.toLocaleString('en-US')+' km from '+first.name+'.';
+  for(const place of atlas.cities){
+   const distance=near.get(place);
+   if(distance>=lo&&distance<=hi)answers.push({place,detail:distance.toLocaleString('en-US')+' km from '+first.name})
+  }
+ }else if(template==='compass'){
+  const other=atlas.ids.get(b),line=atlas.ids.get(c);
+  if(!other||!line||new Set([key,b,c]).size!==3||line.lat===first.lat)return null;
+  // The nearer reference lies on the opposite side of the latitude line,
+  // so none of the names in the clue can be a correct answer.
+  const north=first.lat<line.lat,far=atlas.distances(other),side=north?'north':'south';
+  prompt='Name a capital '+side+' of '+line.name+' and closer to '+first.name+' than to '+other.name+'.';
+  if(prompt.length>88)return null;
+  for(const place of atlas.cities){
+   if(!(north?place.lat>line.lat:place.lat<line.lat)||near.get(place)>=far.get(place))continue;
+   answers.push({place,detail:side+' of '+line.name+' · '+near.get(place).toLocaleString('en-US')+' km to '+first.name+' vs '+far.get(place).toLocaleString('en-US')+' km to '+other.name})
+  }
+ }else return null;
+ if(answers.length<20)return null;
+ return {id,template,prompt,answers:answers.map(({place,detail},i)=>({
+  name:place.name,aliases:place.aliases,wiki:place.wiki,langs:place.langs,
+  detail,tier:Math.floor(i*5/answers.length)
+ }))}
+}
+function drawFlight(atlas,recent=[],rng=Math.random){
+ if(!atlas)return null;
+ const cities=atlas.cities,pick=()=>cities[Math.floor(rng()*(rng()<.65?60:cities.length))];
+ for(let attempt=0;attempt<48;attempt++){
+  const a=pick(),b=pick(),c=pick();
+  if(new Set([a,b,c]).size!==3)continue;
+  let id;
+  if(rng()<.5){
+   const d=atlas.distances(a),x=d.get(b),y=d.get(c),step=rng()<.55?250:25;
+   const lo=Math.floor(Math.min(x,y)/step)*step,hi=Math.ceil(Math.max(x,y)/step)*step;
+   id=['range',a.qid,lo,hi].join('-')
+  }else id=['compass',a.qid,b.qid,c.qid].join('-');
+  if(recent.includes(id))continue;
+  const q=flightQuestion(atlas,id);if(q)return q
+ }
+ return null
+}
+
+const atlas=flightAtlas(JSON.parse(readFileSync(join(dir,'fallback.json'),'utf8')).questions);
+assert(atlas,'Missing or invalid Wikidata capital coordinates.');
 const API='https://query.wikidata.org/sparql';
 const DAY=86400000, N=7, MIN=20, LOOKBACK=60, CAP=120, MAX_TRIES=32;
 const agent='FarOutTrivia/1.0 (educational GitHub Pages game; daily public trivia data generator)';
@@ -238,6 +313,16 @@ async function collect(spec) {
 async function generate(day,history) {
  const pack=[],used=new Set();let attempts=0,errors=0;
  const candidates=plan(day,history);
+ // Every third UTC date adds one computed geography clue to six live WDQS prompts.
+ // As with live prompts, prepare one immutable answer list for all players.
+ let flight=null;
+ if(Object.keys(history).length>=2 && Math.floor(Date.parse(day)/DAY)%3===0){
+  let seed=Number(day.replaceAll('-',''));
+  const rng=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+  const omit=Object.entries(history).filter(([d])=>Math.abs(Date.parse(day)-Date.parse(d))<=DAY*LOOKBACK).flatMap(([,keys])=>keys);
+  flight=drawFlight(atlas,omit,rng);
+  if(flight)validateQuestion(flight);
+ }
  for(const spec of candidates){
   if(used.has(spec.template))continue;
   if(++attempts>MAX_TRIES)break;
@@ -246,6 +331,7 @@ async function generate(day,history) {
    const q=await collect(spec);if(!q){console.log('Insufficient clear entries');continue}
    validateQuestion(q); used.add(spec.template);pack.push(q);
    console.log('Accepted',q.answers.length);
+   if(pack.length===N-1&&flight)pack.splice(3,0,flight);
    if(pack.length===N)return pack;
   }catch(e){
    console.warn('Rejected',spec.id,e.message);
@@ -258,7 +344,11 @@ async function generate(day,history) {
 function validateQuestion(q,live=true) {
  const spec=byId.get(q.id);
  assert(safe(q.prompt)&&/^Name .+\.$/.test(q.prompt),'Invalid prompt');
- if(live)assert(spec&&q.prompt===spec.prompt&&q.template===spec.template,'Unapproved topic');
+ if(live&&(q.template==='range'||q.template==='compass')){
+  const expected=flightQuestion(atlas,q.id);
+  assert(expected,'Invalid geography clue');
+  assert.deepEqual(q,expected,'Question differs from its Wikidata coordinates');
+ }else if(live)assert(spec&&q.prompt===spec.prompt&&q.template===spec.template,'Unapproved topic');
  assert(Array.isArray(q.answers)&&q.answers.length>=(live?MIN:30),'Too few answers');
  const exact=new Set(),counts=[0,0,0,0,0];
  q.answers.forEach((a,i)=>{
@@ -323,7 +413,7 @@ async function main(){
  for(const q of fallback.questions)validateQuestion(q,false);
  const old=await read('daily'),existing=await read('bank');
  if(existing||old||check){assert(existing&&old,'Incomplete snapshot');checkBank(existing,old)}
- console.log(templates.length+' templates, '+pool.length+' variants, snapshots verified.');
+ console.log(templates.length+' live templates, '+pool.length+' candidates + 2 computed templates from '+atlas.cities.length+' capitals. Snapshots verified.');
  if(check)return;
  const bank=existing||{questions:[],history:{}};
  const now=Date.now(),today=date(now),tomorrow=date(now+DAY);
@@ -350,5 +440,5 @@ async function main(){
  console.log('Published locally through',latest.date);
 }
 if(process.argv[1]===fileURLToPath(import.meta.url))main().catch(e=>{console.error(e.message);process.exitCode=1});
-export {refine,templates,plan,collect,generate,validateQuestion,checkBank,clean};
+export {atlas,drawFlight,flightQuestion,flightDistance,refine,templates,plan,collect,generate,validateQuestion,checkBank,clean};
 
